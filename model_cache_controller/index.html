@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Model Cache</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><a href="#" aria-label="Model Cache home">Model Cache</a><span id="connection">Connecting…</span></header>
+<main>
+  <section class="heading">
+    <div><h1>Model cache</h1><p>Stage model weights and manage disk residency across inference hosts.</p></div>
+    <button id="refresh" class="secondary">Refresh</button>
+  </section>
+  <p id="notice" role="status" hidden></p>
+  <form id="login" hidden><label>Administrator token<input name="token" type="password" required autocomplete="off"></label><button>Connect</button></form>
+  <nav aria-label="Console views">
+    <button data-view="inventory" aria-current="page">Hosts</button>
+    <button data-view="discover">Find models</button>
+    <button data-view="configuration">Configuration</button>
+    <button data-view="access">Client tokens</button>
+  </nav>
+  <section id="inventory" class="view">
+    <div id="hosts"></div>
+    <section class="panel"><h2>Recent operations</h2><div id="jobs"></div></section>
+  </section>
+  <section id="discover" class="view panel" hidden>
+    <h2>Find models</h2>
+    <form id="search">
+      <label>Search registries<input name="query" type="search" maxlength="100" required placeholder="Qwen, Gemma, Llama…"></label>
+      <button>Search</button>
+    </form>
+    <div id="results"></div>
+    <h3>Stage by identifier</h3>
+    <form id="stage">
+      <label>Host<select name="host" class="host-select" required></select></label>
+      <label>Registry<select name="provider"><option value="huggingface">Hugging Face</option><option value="ollama">Ollama</option></select></label>
+      <label>Model<input name="model" required placeholder="org/model or name:tag"></label>
+      <label>HF file patterns<textarea name="include" class="patterns" rows="2" placeholder="Optional, one glob per line"></textarea></label>
+      <button>Stage model</button>
+    </form>
+  </section>
+  <section id="configuration" class="view panel" hidden>
+    <h2>Host configuration</h2>
+    <p>Set a cache directory and idle retention in seconds. A value of 0 keeps weights until removal.</p>
+    <form id="config">
+      <label>Configuration JSON<textarea name="json" required spellcheck="false" rows="16"></textarea></label>
+      <div class="actions"><button>Apply configuration</button><button type="button" class="secondary" id="export">Download JSON</button></div>
+    </form>
+  </section>
+  <section id="access" class="view panel" hidden>
+    <h2>Client tokens</h2>
+    <p>Each token connects a single host. Copy the token when it is created.</p>
+    <form id="mint">
+      <label>Host<select name="host" class="host-select" required></select></label>
+      <label>Token name<input name="name" required pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]{0,63}" placeholder="host-client"></label>
+      <button>Mint token</button>
+    </form>
+    <label id="minted" hidden>New token<input readonly></label>
+    <div id="tokens"></div>
+  </section>
+</main>
+</body>
+</html>
