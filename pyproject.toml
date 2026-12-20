@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "model-cache-controller"
+version = "0.1.0"
+description = "Manage model weights across inference hosts"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+
+[project.scripts]
+model-cache = "model_cache_controller.__main__:main"
+
+[tool.setuptools.package-data]
+model_cache_controller = ["index.html", "app.js", "style.css"]
