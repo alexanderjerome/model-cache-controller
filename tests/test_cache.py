@@ -96,7 +96,7 @@ class IntegrationTest(unittest.TestCase):
         parser = OllamaCatalog()
         parser.feed('<a href="/library/qwen3">first</a><a href="/library/qwen3">duplicate</a>'
                     '<a href="//elsewhere/qwen3">external</a>')
-        self.assertEqual(list(parser.models), ["qwen3"])
+        self.assertEqual([row["name"] for row in parser.models.values()], ["qwen3"])
         cache = Cache(self.root, {**self.cfg["hosts"]["alpha"], "ollama_url": "http://127.0.0.1:11434"})
         key = model_key("ollama", "qwen3")
         with patch("model_cache_controller.agent.subprocess.run") as pull:

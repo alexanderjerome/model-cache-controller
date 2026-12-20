@@ -63,12 +63,30 @@ function empty(container, label) {
 
 async function operation(host, key, action, include = []) {
   const separator = key.indexOf(":");
-  await api("jobs", "POST", {host, provider: key.slice(0, separator), model: key.slice(separator + 1), action, include});
+  const job = await api("jobs", "POST", {host, provider: key.slice(0, separator), model: key.slice(separator + 1), action, include});
   await refresh();
-  notice(`Queued ${action} on ${host}.`);
+  notice(job.state === "pending" ? `Requested ${action} on ${host}. Approval pending.` : `Queued ${action} on ${host}.`);
 }
 
 function render() {
+  const admin = snapshot.role === "admin";
+  for (const item of all(".admin-only, [data-view=configuration]")) item.hidden = !admin;
+  one("#owner-field").hidden = !admin || !adminToken;
+  const engine = one("#engines");
+  const selected = engine.value;
+  engine.replaceChildren(new Option("All engines", "all"), ...snapshot.engines.map(name => new Option(name, name)));
+  if (snapshot.engines.includes(selected)) engine.value = selected;
+  const requests = one("#requests");
+  requests.replaceChildren(...Object.values(snapshot.requests).reverse().map(row => {
+    const actions = admin && row.state === "pending" ? ["approve", "deny"].map(decision =>
+      button(decision === "approve" ? "Approve" : "Deny", async () => {
+        await api("decisions", "POST", {id: row.id, decision});
+        await refresh();
+      }, decision === "approve" ? "" : "danger")) : [];
+    return line(`${row.host} · ${row.action} · ${row.key}`,
+      `${row.requested_by} · ${row.state}${row.decided_by ? " · " + row.decided_by : ""}`, ...actions);
+  }));
+  empty(requests, "No model requests yet.");
   const hosts = one("#hosts");
   hosts.replaceChildren();
   for (const [name, config] of Object.entries(snapshot.config.hosts)) {
@@ -106,9 +124,9 @@ function render() {
   if (!configDirty) one("#config textarea").value = JSON.stringify(snapshot.config, null, 2);
   const tokens = one("#tokens");
   tokens.replaceChildren(...Object.entries(snapshot.tokens).map(([name, token]) =>
-    line(name, token.host, button("Revoke", async () => {
+    line(name, token.host || `Member · ${token.owner}`, button("Revoke", async () => {
       if (!confirm(`Revoke ${name}?`)) return;
-      await api("tokens", "DELETE", {name});
+      await api(token.owner ? "agent-tokens" : "tokens", "DELETE", {name});
       one("#minted input").value = "";
       one("#minted").hidden = true;
       await refresh();
@@ -158,29 +176,48 @@ form("#mint", async data => {
   one("#minted").hidden = false;
   await refresh();
 });
+form("#mint-agent", async data => {
+  const result = await api("agent-tokens", "POST", data);
+  one("#minted input").value = result.token;
+  one("#minted").hidden = false;
+  await refresh();
+});
 form("#search", async data => {
   const results = one("#results");
-  results.replaceChildren(el("p", "Searching Hugging Face and Ollama…"));
-  const groups = await Promise.allSettled(["huggingface", "ollama"].map(provider =>
-    api(`search?${new URLSearchParams({provider, q: data.query})}`)));
-  results.replaceChildren();
-  groups.forEach((group, index) => {
-    const label = index === 0 ? "Hugging Face" : "Ollama";
-    results.append(el("h3", label));
-    if (group.status === "rejected") {
-      results.append(el("p", group.reason.message));
-      return;
-    }
-    if (!group.value.length) results.append(el("p", "No matching models."));
-    for (const model of group.value) {
-      const modelRow = line(model.model, label, button("Select", () => {
-        one("#stage [name=provider]").value = model.provider;
+  results.replaceChildren(el("p", "Searching model registries…"));
+  const params = new URLSearchParams({provider: data.provider, q: data.query});
+  if (data.task) params.set("task", data.task);
+  if (data.max_gb) params.set("max_bytes", String(Math.floor(Number(data.max_gb) * 1e9)));
+  try {
+    const found = await api(`search?${params}`);
+    results.replaceChildren();
+    for (const [name, error] of Object.entries(found.errors || {})) results.append(el("p", `${name} · ${error}`));
+    for (const model of found.results || found) {
+      const stats = [model.provider, model.task];
+      if (model.size_bytes !== null) stats.push(`${(model.size_bytes / 1e9).toFixed(2)} GB · ${model.size_basis || "reported size"}`);
+      if (model.downloads !== null) stats.push(`${model.downloads.toLocaleString()} downloads`);
+      if (model.likes !== null) stats.push(`${model.likes.toLocaleString()} likes`);
+      const actions = [];
+      if (model.stage_provider) actions.push(button("Select", () => {
+        one("#stage [name=provider]").value = model.stage_provider;
         one("#stage [name=model]").value = model.model;
         one("#stage [name=host]").focus();
       }));
-      results.append(modelRow);
+      if (model.official_url) {
+        const link = el("a", "Official page");
+        link.href = model.official_url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        actions.push(link);
+      }
+      const row = line(model.model, stats.filter(Boolean).join(" · "), ...actions);
+      if (model.description) row.firstChild.append(el("p", model.description));
+      results.append(row);
     }
-  });
+    empty(results, "No matching models.");
+  } catch (error) {
+    results.replaceChildren(el("p", error.message));
+  }
 });
 one("#refresh").onclick = () => perform(one("#refresh"), refresh);
 one("#config textarea").oninput = () => { configDirty = true; };

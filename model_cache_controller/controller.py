@@ -1,9 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
 import logging
+import re
 from pathlib import Path
 import secrets
 import threading
@@ -12,11 +14,12 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 
 from .core import HOST, digest, inventory_record, model_key, read_json, validate_config, write_json
-from .search import search
+from .mcp import handle_mcp
+from .search import DEFAULTS, search
 
 
 class Controller:
-    def __init__(self, state_path, config, admin_token, identity_header):
+    def __init__(self, state_path, config, admin_token, identity_header, admin_group=None, engines=None):
         self.path = state_path
         self.lock = threading.Lock()
         self.state = read_json(state_path, {"config": {"hosts": {}}, "tokens": {}, "jobs": {}, "status": {}})
@@ -25,6 +28,9 @@ class Controller:
             write_json(self.path, self.state)
         self.admin_hash = digest(admin_token) if admin_token else None
         self.identity_header = identity_header
+        self.admin_group = admin_group
+        self.engines = engines or DEFAULTS
+        self.state.setdefault("requests", {})
 
     def authorize(self, headers):
         token = headers.get("Authorization", "")
@@ -32,12 +38,14 @@ class Controller:
             hashed = digest(token[7:])
             if self.admin_hash and hmac.compare_digest(hashed, self.admin_hash):
                 return "admin", None
-            for name, record in self.state["tokens"].items():
+            for record in self.state["tokens"].values():
                 if hmac.compare_digest(record["hash"], hashed):
-                    return "client", record["host"]
+                    return ("member", record["owner"]) if "owner" in record else ("client", record["host"])
             return None, None
         if self.identity_header and headers.get(self.identity_header, "").strip():
-            return "admin", None
+            groups = re.split(r"[|,]", headers.get("X-Authentik-Groups", ""))
+            role = "admin" if not self.admin_group or self.admin_group in groups else "member"
+            return role, headers[self.identity_header].strip()
         return None, None
 
     def apply_config(self, config):
@@ -45,18 +53,19 @@ class Controller:
         hosts = config["hosts"]
         self.state["config"] = config
         self.state["tokens"] = {name: row for name, row in self.state["tokens"].items()
-                                if row["host"] in hosts}
+                                if "owner" in row or row["host"] in hosts}
         self.state["status"] = {host: row for host, row in self.state["status"].items() if host in hosts}
-        for job in self.state["jobs"].values():
-            if job["state"] == "queued" and job["host"] not in hosts:
-                job.update(state="cancelled", detail="Host removed")
+        for queue, status in (("jobs", "queued"), ("requests", "pending")):
+            for job in self.state.get(queue, {}).values():
+                if job["state"] == status and job["host"] not in hosts:
+                    job.update(state="cancelled", detail="Host removed")
 
     def handle(self, method, route, query, payload, headers):
         if route == "/api/search" and method == "GET":
             with self.lock:
                 role, _ = self.authorize(headers)
-            if role == "admin":
-                return 200, search(query.get("provider", [""])[0], query.get("q", [""])[0])
+            if role in ("admin", "member"):
+                return 200, self.find_models({key: values[0] for key, values in query.items()})
         with self.lock:
             previous = self.state
             if method != "GET":
@@ -73,12 +82,27 @@ class Controller:
             return 401, {"error": "Sign in or provide an API token"}
         if route == "/api/client" and method == "POST" and role == "client":
             return 200, self.check_in(host, payload)
-        if role != "admin":
+        if role not in ("admin", "member"):
+            return 403, {"error": "Operator access required"}
+        if route == "/api/jobs" and method == "POST" and role == "member":
+            job = self.prepare_job(payload)
+            job.update(state="pending", requested_by=host)
+            self.state["requests"][job["id"]] = job
+            return self.save(job)
+        if route == "/api/agent-tokens" and method in ("POST", "DELETE"):
+            return self.agent_token(method, payload, host, role, headers)
+        if role == "member" and (route, method) != ("/api/state", "GET"):
             return 403, {"error": "Administrator access required"}
         if route == "/api/state" and method == "GET":
-            tokens = {name: {"host": token["host"]}
-                      for name, token in self.state["tokens"].items()}
+            tokens = {name: {key: row[key] for key in ("host", "owner") if key in row}
+                      for name, row in self.state["tokens"].items()
+                      if role == "admin" or row.get("owner") == host}
             state = deepcopy(self.state)
+            if role == "member":
+                state["jobs"] = {key: row for key, row in state["jobs"].items()
+                                 if row.get("requested_by") == host}
+                state["requests"] = {key: row for key, row in state["requests"].items()
+                                     if row["requested_by"] == host}
             for host in state["status"].values():
                 valid = {}
                 for key, record in host["models"].items():
@@ -87,7 +111,7 @@ class Controller:
                     except ValueError:
                         continue
                 host["models"] = valid
-            return 200, {**state, "tokens": tokens}
+            return 200, {**state, "tokens": tokens, "role": role, "engines": list(self.engines)}
         if route == "/api/config" and method == "PUT":
             self.apply_config(payload)
         elif route == "/api/tokens" and method == "POST":
@@ -107,6 +131,8 @@ class Controller:
         elif route == "/api/jobs" and method == "POST":
             job = self.enqueue(payload)
             return self.save(job)
+        elif route == "/api/decisions" and method == "POST":
+            return self.decide(payload, host or "administrator token")
         else:
             return 404, {"error": "Unknown endpoint"}
         return self.save({"ok": True})
@@ -115,16 +141,13 @@ class Controller:
         write_json(self.path, self.state)
         return 200, payload
 
-    def enqueue(self, body):
+    def prepare_job(self, body):
         host, action = body.get("host"), body.get("action")
         if not isinstance(host, str) or host not in self.state["config"]["hosts"]:
             raise ValueError("Choose a configured host")
         if action not in ("add", "remove", "touch"):
             raise ValueError("Unknown operation")
         key = model_key(body.get("provider"), body.get("model"))
-        for job in self.state["jobs"].values():
-            if job["host"] == host and job["key"] == key and job["state"] == "queued":
-                raise ValueError("An operation for this model is already queued")
         include = body.get("include", [])
         if (not isinstance(include, list) or len(include) > 20 or any(
                 not isinstance(pattern, str) or not pattern or len(pattern) > 200 or
@@ -135,8 +158,72 @@ class Controller:
         identifier = secrets.token_hex(12)
         job = {"id": identifier, "host": host, "key": key, "action": action,
                "state": "queued", "created": time.time(), "include": include}
-        self.state["jobs"][identifier] = job
         return job
+
+    def enqueue(self, body):
+        job = self.prepare_job(body)
+        return self.queue(job)
+
+    def queue(self, job):
+        if any(row["host"] == job["host"] and row["key"] == job["key"] and row["state"] == "queued"
+               for row in self.state["jobs"].values()):
+            raise ValueError("An operation for this model is already queued")
+        self.state["jobs"][job["id"]] = job
+        return job
+
+    def decide(self, body, who):
+        identifier = body.get("id")
+        pending = self.state["requests"].get(identifier) if isinstance(identifier, str) else None
+        action = body.get("decision")
+        if not pending or pending["state"] != "pending" or action not in ("approve", "deny"):
+            raise ValueError("Choose a pending request and an approval decision")
+        if action == "approve":
+            if pending["host"] not in self.state["config"]["hosts"]:
+                raise ValueError("Request host no longer exists")
+            self.queue({**pending, "state": "queued"})
+        pending.update(state="approved" if action == "approve" else "denied",
+                       decided_by=who, decided_at=time.time())
+        return self.save(pending)
+
+    def agent_token(self, method, body, user, role, headers):
+        name = body.get("name")
+        if not isinstance(name, str) or not HOST.fullmatch(name):
+            raise ValueError("Choose a valid token name")
+        record = self.state["tokens"].get(name)
+        if method == "DELETE":
+            if record is None or "owner" not in record or (role != "admin" and record["owner"] != user):
+                return 404, {"error": "Unknown agent token"}
+            del self.state["tokens"][name]
+            return self.save({"ok": True})
+        if headers.get("Authorization") and role == "member":
+            return 403, {"error": "Mint agent tokens from your signed-in browser"}
+        if record:
+            return 409, {"error": "Token name already exists"}
+        owner = user or body.get("owner")
+        if not isinstance(owner, str) or not owner.strip() or len(owner) > 100:
+            raise ValueError("Specify the owner of this member token")
+        token = secrets.token_urlsafe(32)
+        self.state["tokens"][name] = {"owner": owner, "hash": digest(token)}
+        return self.save({"name": name, "token": token})
+
+    def find_models(self, args):
+        provider = args.get("provider", "all")
+        limit = int(args.get("limit", 8))
+        max_bytes = args.get("max_bytes")
+        def lookup(name):
+            return search(name, args.get("q", ""), self.engines, limit,
+                          args.get("task"), int(max_bytes) if max_bytes else None)
+        if provider != "all":
+            return lookup(provider)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = {name: pool.submit(lookup, name) for name in self.engines}
+            results, errors = [], {}
+            for name, future in futures.items():
+                try:
+                    results.extend(future.result())
+                except (OSError, ValueError) as exc:
+                    errors[name] = str(exc)
+            return {"results": results, "errors": errors}
 
     def check_in(self, host, body):
         config = self.state["config"]["hosts"].get(host)
@@ -178,7 +265,9 @@ class Handler(BaseHTTPRequestHandler):
         logging.info("%s %s", self.client_address[0], fmt % args)
 
     def respond(self, status, data, mime="application/json"):
-        if mime == "application/json":
+        if data is None:
+            data = b""
+        elif mime == "application/json":
             data = json.dumps(data).encode()
         self.send_response(status)
         self.send_header("Content-Type", mime)
@@ -201,6 +290,9 @@ class Handler(BaseHTTPRequestHandler):
             name, mime = ASSETS[route.path]
             self.respond(200, Path(__file__).with_name(name).read_bytes(), mime)
             return
+        if route.path == "/mcp" and self.command != "POST":
+            self.respond(405, {"error": "Use POST for stateless MCP"})
+            return
         try:
             body = {}
             if self.command != "GET":
@@ -212,8 +304,11 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(size))
                 if not isinstance(body, dict):
                     raise ValueError("Expected a JSON object")
-            status, result = self.controller.handle(self.command, route.path, parse_qs(route.query),
-                                                    body, self.headers)
+            if route.path == "/mcp":
+                status, result = handle_mcp(self.controller, body, self.headers)
+            else:
+                status, result = self.controller.handle(self.command, route.path, parse_qs(route.query),
+                                                        body, self.headers)
         except ValueError as error:
             status, result = 400, {"error": str(error)}
         except (URLError, TimeoutError):

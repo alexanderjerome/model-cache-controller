@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 from .agent import Cache, run_agent
 from .controller import Controller, serve
 from .core import PROVIDERS, request
+from .search import load_engines
 
 
 def main():
@@ -23,18 +24,24 @@ def main():
     controller.add_argument("--state", type=Path, required=True)
     controller.add_argument("--config", type=Path)
     controller.add_argument("--identity-header")
+    controller.add_argument("--admin-group")
+    controller.add_argument("--search-engines", type=Path)
     agent = commands.add_parser("client")
     agent.add_argument("--root", type=Path, required=True)
     agent.add_argument("--state", type=Path, required=True)
     agent.add_argument("--interval", type=int, default=10)
     agent.add_argument("--once", action="store_true")
 
+    commands.add_parser("mcp-stdio", help="Bridge a protected token file to the remote MCP endpoint")
     commands.add_parser("status")
     commands.add_parser("config-export")
     commands.add_parser("config-apply").add_argument("file", type=Path)
     query = commands.add_parser("search")
     query.add_argument("query")
-    query.add_argument("--provider", choices=PROVIDERS, action="append")
+    query.add_argument("--provider")
+    query.add_argument("--limit", type=int, default=8)
+    query.add_argument("--task")
+    query.add_argument("--max-bytes", type=int)
     for action in ("add", "remove", "touch", "use"):
         operation = commands.add_parser(action)
         operation.add_argument("host" if action != "use" else "directory", type=Path if action == "use" else str)
@@ -48,6 +55,13 @@ def main():
     token.add_argument("host")
     token.add_argument("name")
     commands.add_parser("token-revoke").add_argument("name")
+    agent_token = commands.add_parser("agent-token-create")
+    agent_token.add_argument("name")
+    agent_token.add_argument("owner")
+    commands.add_parser("agent-token-revoke").add_argument("name")
+    decision = commands.add_parser("decide")
+    decision.add_argument("id")
+    decision.add_argument("decision", choices=["approve", "deny"])
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     command = args.command
@@ -56,12 +70,30 @@ def main():
         token = args.token_file.read_text().strip() if args.token_file else None
         if command == "serve":
             config = json.loads(args.config.read_text()) if args.config else None
-            serve(Controller(args.state, config, token, args.identity_header), args.listen, args.port)
+            serve(Controller(args.state, config, token, args.identity_header, args.admin_group,
+                             load_engines(args.search_engines)), args.listen, args.port)
             return 0
         if command == "client":
             if not token or args.interval < 1:
                 parser.error("client requires a token file and a positive interval")
             run_agent(args.url, token, args.root, args.state, args.interval, args.once)
+            return 0
+        if command == "mcp-stdio":
+            if not token:
+                parser.error("mcp-stdio requires a token file")
+            for line in sys.stdin:
+                message = None
+                try:
+                    message = json.loads(line)
+                    reply = request(args.url.rstrip("/") + "/mcp", token=token,
+                                    payload=message, timeout=45)
+                except (OSError, ValueError) as exc:
+                    if not isinstance(message, dict) or "id" not in message:
+                        continue
+                    reply = {"jsonrpc": "2.0", "id": message["id"],
+                             "error": {"code": -32000, "message": str(exc)}}
+                if reply is not None:
+                    print(json.dumps(reply), flush=True)
             return 0
         if command == "use":
             argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
@@ -80,19 +112,23 @@ def main():
         elif command == "config-apply":
             result = call("config", payload=json.loads(args.file.read_text()), method="PUT")
         elif command == "search":
-            result = {}
-            for provider in args.provider or PROVIDERS:
-                try:
-                    result[provider] = call("search?" + urlencode({"provider": provider, "q": args.query}))
-                except (HTTPError, URLError) as exc:
-                    result[provider] = {"error": str(exc)}
-            print(json.dumps(result, indent=2))
-            return int(all(isinstance(rows, dict) for rows in result.values()))
+            query = {"q": args.query, "provider": args.provider or "all", "limit": args.limit}
+            if args.task:
+                query["task"] = args.task
+            if args.max_bytes:
+                query["max_bytes"] = args.max_bytes
+            result = call("search?" + urlencode(query))
         elif command in ("add", "remove", "touch"):
             result = call("jobs", payload={"host": args.host, "provider": args.provider,
                                          "model": args.model, "action": command, "include": getattr(args, "include", [])})
         elif command == "token-create":
             result = call("tokens", payload={"host": args.host, "name": args.name})
+        elif command == "agent-token-create":
+            result = call("agent-tokens", payload={"name": args.name, "owner": args.owner})
+        elif command == "agent-token-revoke":
+            result = call("agent-tokens", method="DELETE", payload={"name": args.name})
+        elif command == "decide":
+            result = call("decisions", payload={"id": args.id, "decision": args.decision})
         else:
             result = call("tokens", method="DELETE", payload={"name": args.name})
         print(json.dumps(result, indent=2))

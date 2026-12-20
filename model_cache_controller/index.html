@@ -20,7 +20,8 @@
     <button data-view="inventory" aria-current="page">Hosts</button>
     <button data-view="discover">Find models</button>
     <button data-view="configuration">Configuration</button>
-    <button data-view="access">Client tokens</button>
+    <button data-view="approvals">Requests</button>
+    <button data-view="access">Access tokens</button>
   </nav>
   <section id="inventory" class="view">
     <div id="hosts"></div>
@@ -30,6 +31,9 @@
     <h2>Find models</h2>
     <form id="search">
       <label>Search registries<input name="query" type="search" maxlength="100" required placeholder="Qwen, Gemma, Llama…"></label>
+      <label>Engine<select name="provider" id="engines"><option value="all">All engines</option></select></label>
+      <label>Task<input name="task" placeholder="e.g. text-generation"></label>
+      <label>Max size (GB)<input type="number" min="0.001" step="any" name="max_gb" placeholder="Any"></label>
       <button>Search</button>
     </form>
     <div id="results"></div>
@@ -50,13 +54,19 @@
       <div class="actions"><button>Apply configuration</button><button type="button" class="secondary" id="export">Download JSON</button></div>
     </form>
   </section>
+  <section id="approvals" class="view panel" hidden><h2>Model requests</h2><div id="requests"></div></section>
   <section id="access" class="view panel" hidden>
-    <h2>Client tokens</h2>
+    <h2>Access tokens</h2>
     <p>Each token connects a single host. Copy the token when it is created.</p>
-    <form id="mint">
+    <form id="mint" class="admin-only">
       <label>Host<select name="host" class="host-select" required></select></label>
       <label>Token name<input name="name" required pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]{0,63}" placeholder="host-client"></label>
       <button>Mint token</button>
+    </form>
+    <form id="mint-agent">
+      <label>Agent token name<input name="name" required placeholder="coding-agent"></label>
+      <label class="admin-only" id="owner-field">Owner (CLI administrator only)<input name="owner" placeholder="Authentik username"></label>
+      <button>Mint member token</button>
     </form>
     <label id="minted" hidden>New token<input readonly></label>
     <div id="tokens"></div>

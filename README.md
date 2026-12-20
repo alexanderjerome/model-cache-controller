@@ -78,11 +78,12 @@ Example Caddy routing. Replace the hostnames and Authentik outpost address:
 cache.example.org {
     route {
         request_header -X-Authentik-Username
+        request_header -X-Authentik-Groups
         handle /outpost.goauthentik.io/* {
             reverse_proxy authentik-outpost.example.internal:9000
         }
         @apiToken {
-            path /api/*
+            path /api/* /mcp
             header Authorization "Bearer *"
         }
         handle @apiToken {
@@ -91,7 +92,7 @@ cache.example.org {
         handle {
             forward_auth authentik-outpost.example.internal:9000 {
                 uri /outpost.goauthentik.io/auth/caddy
-                copy_headers X-Authentik-Username
+                copy_headers X-Authentik-Username X-Authentik-Groups
             }
             reverse_proxy 127.0.0.1:8185
         }
@@ -104,3 +105,46 @@ Bearer requests bypass the browser redirect and still require the controller's a
 ## Development
 
 Run `python -m unittest discover -s tests -v` and `node --check model_cache_controller/app.js`. The integration tests exercise HTTP authorization, CLI, job routing, client staging, Ollama's loaded-model guard, leases and eviction.
+
+## Agent tools and approvals
+
+When configuring Authentik forward-auth, copy both `X-Authentik-Username` and
+`X-Authentik-Groups`, after removing both incoming headers. Run the controller
+with `--identity-header X-Authentik-Username --admin-group platform-admins`.
+Select the users allowed to sign in through Authentik's application policy.
+Members see inventory and their requests, and may request stage, remove, or
+touch operations. The Requests tab lets administrators approve or deny them.
+An approved request becomes a client job. Administrator actions are immediate.
+
+The Access tokens tab issues member tokens for tools. An administrator using
+the CLI can mint one with `model-cache agent-token-create NAME AUTHENTIK_USERNAME`.
+Connect an MCP client to `https://cache.example.org/mcp` using
+`Authorization: Bearer TOKEN`. Route `/mcp` alongside `/api/*` in the proxy's
+bearer route. The streamable HTTP endpoint exposes `search_models`,
+`list_cache`, and `request_model_action`; it does not expose host configuration,
+token issuance, or approvals. Treat member tokens as credentials and revoke
+them when the user or agent no longer needs access.
+
+## Search engines
+
+`--search-engines search-engines.example.json` replaces the built-in catalog.
+Each engine defines its HTTPS endpoint, query parameter, fixed parameters,
+response format, dotted path to the result array, and a map from normalized
+fields to response paths. JSON API engines need no Python adapter. Ollama
+catalog HTML has a built-in adapter. A provider is discovery-only unless
+`stage_provider` identifies an installed download adapter.
+
+Search can use a Hugging Face task label and a maximum known artifact size.
+Unknown metrics are JSON null. Hugging Face download counts and Ollama pull
+counts have different meanings and should not be compared as identical
+measurements. Hugging Face may expose individual artifact sizes without a
+single unambiguous model size. Ollama's size is calculated from the `latest`
+manifest layers and does not describe other tags. Registry metadata may be
+missing, gated, transiently unavailable, or incomplete.
+
+For Codex using a protected token file, register the bundled stdio bridge:
+
+```sh
+codex mcp add model-cache -- model-cache --url https://cache.example.org \
+  --token-file /path/to/member.token mcp-stdio
+```
