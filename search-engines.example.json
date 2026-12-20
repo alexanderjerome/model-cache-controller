@@ -1,0 +1,38 @@
+{
+  "huggingface": {
+    "format": "json",
+    "endpoint": "https://huggingface.co/api/models",
+    "query_key": "search",
+    "params": {
+      "limit": 12,
+      "sort": "downloads",
+      "direction": -1,
+      "full": "true",
+      "cardData": "true"
+    },
+    "fields": {
+      "model": "id",
+      "description": "cardData.description",
+      "downloads": "downloads",
+      "likes": "likes",
+      "task": "pipeline_tag",
+      "tags": "tags"
+    },
+    "official_prefix": "https://huggingface.co/",
+    "enrich": "huggingface",
+    "stage_provider": "huggingface"
+  },
+  "ollama": {
+    "format": "ollama_html",
+    "endpoint": "https://ollama.com/search",
+    "query_key": "q",
+    "fields": {
+      "model": "name",
+      "description": "description",
+      "downloads": "downloads"
+    },
+    "official_prefix": "https://ollama.com/library/",
+    "enrich": "ollama",
+    "stage_provider": "ollama"
+  }
+}
