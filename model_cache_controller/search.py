@@ -5,6 +5,27 @@ from urllib.request import Request, urlopen
 from .core import model_key, request
 
 
+def details(provider, model):
+    key = model_key(provider, model)
+    model = key.split(":", 1)[1]
+    if provider == "huggingface":
+        row = request("https://huggingface.co/api/models/" + model + "?blobs=true")
+        files = row.get("siblings", [])
+        weights = [file for file in files if file.get("rfilename", "").endswith(
+            (".gguf", ".safetensors", ".bin", ".msgpack"))]
+        if not weights:
+            weights = files
+        size = sum(file.get("size") or (file.get("lfs") or {}).get("size", 0) for file in weights)
+        return {"bytes": size or row.get("usedStorage"), "parameters":
+                (row.get("safetensors") or {}).get("total"), "variant": "Selected weight files may differ"}
+    name, _, tag = model.partition(":")
+    if "/" in name:
+        raise ValueError("Only library Ollama models support estimates")
+    manifest = request(f"https://registry.ollama.ai/v2/library/{name}/manifests/{tag}")
+    size = sum(layer.get("size", 0) for layer in manifest.get("layers", []))
+    return {"bytes": size or None, "parameters": None, "variant": tag}
+
+
 class OllamaCatalog(HTMLParser):
     def __init__(self):
         super().__init__()

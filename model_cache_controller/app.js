@@ -61,6 +61,10 @@ function empty(container, label) {
   if (!container.children.length) container.append(el("p", label));
 }
 
+function bytes(value) {
+  return Number.isFinite(value) ? `${(value / 1024 ** 3).toFixed(1)} GiB` : "unknown";
+}
+
 async function operation(host, key, action, include = [], mirrorFrom = null, directory = null) {
   const separator = key.indexOf(":");
   await api("jobs", "POST", {host, provider: key.slice(0, separator), model: key.slice(separator + 1), action, include,
@@ -100,7 +104,8 @@ function render() {
   empty(hosts, "Add a host in Configuration to get started.");
   const jobs = one("#jobs");
   jobs.replaceChildren(...Object.values(snapshot.jobs).reverse().slice(0, 30).map(job =>
-    line(`${job.host} · ${job.action} · ${job.key}`, `${job.state}${job.detail ? " · " + job.detail : ""}`)));
+    line(`${job.host} · ${job.action} · ${job.key}`,
+      `${job.state}${job.state === "running" ? ` · ${bytes(job.bytes || 0)} staged in cold storage` : ""}${job.detail ? " · " + job.detail : ""}`)));
   empty(jobs, "No operations yet.");
   for (const select of all(".host-select")) {
     const previous = select.value;
@@ -182,11 +187,19 @@ form("#search", async data => {
     }
     if (!group.value.length) results.append(el("p", "No matching models."));
     for (const model of group.value) {
-      const modelRow = line(model.model, label, button("Select", () => {
+      const detail = el("span", "Storage and hardware: not yet estimated");
+      const modelRow = line(model.model, label, button("Estimate", async () => {
+        detail.textContent = "Checking model metadata…";
+        try {
+          const info = await api(`details?${new URLSearchParams({provider: model.provider, model: model.model})}`);
+          detail.textContent = info.bytes ? `Cold storage ≥ ${bytes(info.bytes)} · suggested GPU memory ≥ ${bytes(info.bytes * 1.25)} plus context/KV cache; CPU offload may use RAM · ${info.variant}` : "Size unavailable; check model files before staging.";
+        } catch (error) { detail.textContent = `Estimate unavailable: ${error.message}`; }
+      }), button("Select", () => {
         one("#stage [name=provider]").value = model.provider;
         one("#stage [name=model]").value = model.model;
         one("#stage [name=host]").focus();
       }));
+      modelRow.firstChild.append(detail);
       results.append(modelRow);
     }
   });
@@ -216,3 +229,6 @@ if (location.pathname === "/pair") {
   });
   else notice("Pairing code missing.");
 } else perform(null, refresh);
+if (location.pathname !== "/pair") setInterval(() => {
+  if (adminToken && document.visibilityState === "visible") perform(null, refresh);
+}, 3000);

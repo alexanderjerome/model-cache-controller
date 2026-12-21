@@ -242,12 +242,26 @@ def retention_worker(root, policy_path, interval, stop):
 def select_route(routes, identity=None):
     for url in routes:
         try:
-            health = request(url.rstrip("/") + "/health", timeout=5)
+            health = request(url.rstrip("/") + "/health", timeout=5, direct=True)
             if health.get("ok") and (identity is None or health.get("identity") == identity):
                 return url.rstrip("/")
-        except (OSError, ValueError, URLError):
+        except (OSError, ValueError, URLError) as exc:
+            logging.warning("Controller route %s unavailable: %s", url, exc)
             continue
     raise ValueError("No reachable controller route with the requested identity")
+
+
+def report_progress(address, token, job, folder, stop):
+    while not stop.is_set():
+        amount = 0
+        try:
+            for path in folder.rglob("*"):
+                if path.is_file() and not path.is_symlink():
+                    amount += path.stat().st_size
+            request(address, token=token, payload={"id": job["id"], "bytes": amount}, timeout=5, direct=True)
+        except (OSError, ValueError, URLError) as exc:
+            logging.warning("Progress update failed: %s", exc)
+        stop.wait(3)
 
 
 def run_agent(url, token, root, state, interval, once=False, routes=None, identity=None):
@@ -270,7 +284,7 @@ def run_agent(url, token, root, state, interval, once=False, routes=None, identi
                     selected = select_route(routes, identity) if routes != [url] or identity else url.rstrip("/")
                     address = selected + "/api/client"
                     outbox = read_json(state, {})
-                    reply = request(address, token=token, payload={
+                    reply = request(address, token=token, direct=True, payload={
                         "models": cache.inventory() if cache else {}, "results": outbox, "error": error,
                         "route": selected,
                     })
@@ -281,17 +295,28 @@ def run_agent(url, token, root, state, interval, once=False, routes=None, identi
                     write_json(policy_path, reply["config"])
                     error = ""
                     for job in reply["jobs"]:
+                        progress_stop = threading.Event()
+                        progress_worker = None
+                        if job["action"] == "add":
+                            folder = cache.folder(job["key"], job.get("directory"))
+                            progress_worker = threading.Thread(target=report_progress,
+                                args=(selected + "/api/progress", token, job, folder, progress_stop), daemon=True)
+                            progress_worker.start()
                         try:
                             cache.operation(job, selected, token)
                             result = {"ok": True}
                         except (ValueError, OSError, subprocess.SubprocessError, URLError) as exc:
                             result = {"ok": False, "detail": str(exc)}
+                        finally:
+                            progress_stop.set()
+                            if progress_worker:
+                                progress_worker.join(timeout=6)
                         outbox = read_json(state, {})
                         outbox[job["id"]] = result
                         write_json(state, outbox)
                     if once:
                         cache.reap()
-                        request(address, token=token, payload={"models": cache.inventory(),
+                        request(address, token=token, direct=True, payload={"models": cache.inventory(),
                                 "results": read_json(state, {}), "error": "", "route": selected})
                         write_json(state, {})
                         return

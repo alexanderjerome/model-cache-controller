@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from model_cache_controller.agent import Cache, lock, retention_worker, run_agent, select_route
 from model_cache_controller.controller import Controller, Handler
 from model_cache_controller.core import digest, model_key, request, write_json
-from model_cache_controller.search import OllamaCatalog
+from model_cache_controller.search import OllamaCatalog, details
 
 
 class IntegrationTest(unittest.TestCase):
@@ -58,6 +58,27 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(self.call("pair", {"code": secret}, token=None)["host"], "alpha")
         with self.assertRaises(HTTPError):
             self.call("pair", {"code": secret}, token=None)
+
+    def test_progress_is_host_scoped_and_finishes(self):
+        token = self.call("tokens", {"host": "alpha", "name": "progress-client"})["token"]
+        other = self.call("tokens", {"host": "beta", "name": "other-client"})["token"]
+        job = self.call("jobs", {"host": "alpha", "provider": "huggingface", "model": "org/model", "action": "add"})
+        with self.assertRaises(HTTPError):
+            self.call("progress", {"id": job["id"], "bytes": 12}, other)
+        self.call("progress", {"id": job["id"], "bytes": 12}, token)
+        self.assertEqual(self.call("state")["jobs"][job["id"]]["state"], "running")
+        self.assertEqual(self.call("client", {"results": {job["id"]: {"ok": True}}}, token)["jobs"], [])
+        self.assertEqual(self.call("state")["jobs"][job["id"]]["state"], "done")
+
+    def test_model_details_use_remote_artifact_sizes(self):
+        with patch("model_cache_controller.search.request", return_value={"siblings": [
+                {"rfilename": "model.gguf", "size": 100}, {"rfilename": "README.md", "size": 10}]}) as remote:
+            self.assertEqual(details("huggingface", "org/model")["bytes"], 100)
+            remote.assert_called_once()
+        with patch("model_cache_controller.search.request", return_value={"layers": [
+                {"size": 200}, {"size": 10}]}) as remote:
+            self.assertEqual(details("ollama", "llama3:8b")["bytes"], 210)
+            remote.assert_called_once()
 
     def test_per_model_directory_and_route_identity(self):
         alternate = str(self.root / "alternate")

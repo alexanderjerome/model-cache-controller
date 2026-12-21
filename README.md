@@ -45,6 +45,8 @@ model-cache --token-file admin.token search qwen
 model-cache --token-file admin.token add gpu-a huggingface org/model --directory /mnt/fast-models --include '*Q4_K_M.gguf'
 model-cache --token-file admin.token add gpu-a ollama qwen3:8b
 model-cache --token-file admin.token status
+
+The web search can fetch artifact sizes for a selected model. Its GPU-memory estimate is a lower-bound heuristic, not a guaranteed fit; context/KV cache and runtime overhead require additional memory. Downloads still stage in the host's configured cold-storage directory. The Operations view refreshes automatically and shows bytes staged while an add job runs.
 model-cache --token-file admin.token touch gpu-a huggingface org/model
 model-cache --token-file admin.token remove gpu-a ollama qwen3:8b
 model-cache --token-file admin.token config-export

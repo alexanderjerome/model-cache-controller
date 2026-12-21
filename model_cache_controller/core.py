@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 HOST = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*(?:/[a-zA-Z0-9][a-zA-Z0-9_.-]*)?(?::[a-zA-Z0-9][a-zA-Z0-9_.-]*)?")
@@ -116,7 +116,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request(url, *, token=None, payload=None, method=None, timeout=20):
+def request(url, *, token=None, payload=None, method=None, timeout=20, direct=False):
     headers = {"Accept": "application/json", "User-Agent": "model-cache-controller/0.1"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -124,7 +124,10 @@ def request(url, *, token=None, payload=None, method=None, timeout=20):
         headers["Content-Type"] = "application/json"
     req = Request(url, headers=headers, method=method,
                   data=None if payload is None else json.dumps(payload).encode())
-    open_request = build_opener(NoRedirect()).open if token else urlopen
+    handlers = [ProxyHandler({})] if direct else []
+    if token:
+        handlers.append(NoRedirect())
+    open_request = build_opener(*handlers).open if handlers else urlopen
     with open_request(req, timeout=timeout) as response:
         data = response.read()
         return json.loads(data) if data else None

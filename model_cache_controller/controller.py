@@ -13,7 +13,7 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 
 from .core import HOST, digest, inventory_record, model_key, read_json, validate_config, write_json
-from .search import search
+from .search import details, search
 
 
 class Controller:
@@ -36,7 +36,7 @@ class Controller:
             return None
         if role == "client" and not any(job["host"] == host and job["key"] == key
                 and job["action"] == "add" and job.get("mirror_from") == source
-                and job["state"] == "queued" for job in self.state["jobs"].values()):
+                and job["state"] in ("queued", "running") for job in self.state["jobs"].values()):
             return None
         config = self.state["config"]["hosts"].get(source)
         if config is None:
@@ -85,11 +85,14 @@ class Controller:
                 job.update(state="cancelled", detail="Host removed")
 
     def handle(self, method, route, query, payload, headers):
-        if route == "/api/search" and method == "GET":
+        if route in ("/api/search", "/api/details") and method == "GET":
             with self.lock:
                 role, _ = self.authorize(headers)
             if role == "admin":
-                return 200, search(query.get("provider", [""])[0], query.get("q", [""])[0])
+                provider = query.get("provider", [""])[0]
+                if route == "/api/search":
+                    return 200, search(provider, query.get("q", [""])[0])
+                return 200, details(provider, query.get("model", [""])[0])
         with self.lock:
             previous = self.state
             if method != "GET":
@@ -120,6 +123,15 @@ class Controller:
             return 401, {"error": "Sign in or provide an API token"}
         if route == "/api/client" and method == "POST" and role == "client":
             return 200, self.check_in(host, payload)
+        if route == "/api/progress" and method == "POST" and role == "client":
+            job = self.state["jobs"].get(payload.get("id"))
+            if not job or job["host"] != host or job["state"] not in ("queued", "running"):
+                return 404, {"error": "Unknown active job"}
+            amount = payload.get("bytes")
+            if type(amount) is not int or amount < 0:
+                raise ValueError("Invalid progress")
+            job.update(state="running", bytes=amount, started=job.get("started", time.time()))
+            return self.save({"ok": True})
         if role != "admin":
             return 403, {"error": "Administrator access required"}
         if route == "/api/state" and method == "GET":
@@ -200,7 +212,7 @@ class Controller:
                 or include or mirror_from == host or mirror_from != self.artifact_host):
             raise ValueError("Choose a local artifact source for a Hugging Face add")
         for job in self.state["jobs"].values():
-            if job["host"] == host and job["key"] == key and job["state"] == "queued":
+            if job["host"] == host and job["key"] == key and job["state"] in ("queued", "running"):
                 raise ValueError("An operation for this model is already queued")
         if (not isinstance(include, list) or len(include) > 20 or any(
                 not isinstance(pattern, str) or not pattern or len(pattern) > 200 or
@@ -229,7 +241,7 @@ class Controller:
         models = {key: inventory_record(key, row) for key, row in models.items()}
         for identifier, result in results.items():
             job = self.state["jobs"].get(identifier)
-            if job and job["host"] == host and job["state"] == "queued":
+            if job and job["host"] == host and job["state"] in ("queued", "running"):
                 if not isinstance(result, dict) or type(result.get("ok")) is not bool:
                     raise ValueError("Invalid operation result")
                 job.update(state="done" if result["ok"] else "failed",
@@ -243,7 +255,7 @@ class Controller:
             del self.state["jobs"][key]
         write_json(self.path, self.state)
         return {"config": config, "jobs": [job for job in self.state["jobs"].values()
-                                            if job["host"] == host and job["state"] == "queued"]}
+                                            if job["host"] == host and job["state"] in ("queued", "running")]}
 
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
