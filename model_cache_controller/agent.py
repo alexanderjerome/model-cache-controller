@@ -252,6 +252,8 @@ def select_route(routes, identity=None):
 
 def run_agent(url, token, root, state, interval, once=False, routes=None, identity=None):
     routes = routes or [url]
+    bootstrap_routes = routes
+    bootstrap_identity = identity
     policy_path = state.with_suffix(".policy.json")
     policy = read_json(policy_path, None)
     cache = Cache(root, policy) if policy is not None else None
@@ -270,9 +272,12 @@ def run_agent(url, token, root, state, interval, once=False, routes=None, identi
                     outbox = read_json(state, {})
                     reply = request(address, token=token, payload={
                         "models": cache.inventory() if cache else {}, "results": outbox, "error": error,
+                        "route": selected,
                     })
                     write_json(state, {})
                     cache = Cache(root, reply["config"])
+                    routes = reply["config"].get("routes", bootstrap_routes)
+                    identity = reply["config"].get("controller_identity", bootstrap_identity)
                     write_json(policy_path, reply["config"])
                     error = ""
                     for job in reply["jobs"]:
@@ -287,7 +292,7 @@ def run_agent(url, token, root, state, interval, once=False, routes=None, identi
                     if once:
                         cache.reap()
                         request(address, token=token, payload={"models": cache.inventory(),
-                                "results": read_json(state, {}), "error": ""})
+                                "results": read_json(state, {}), "error": "", "route": selected})
                         write_json(state, {})
                         return
                 except (OSError, ValueError, URLError) as exc:

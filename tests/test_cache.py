@@ -83,6 +83,16 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(select_route(["http://127.0.0.1:1", self.url], "expected-controller"), self.url)
         with self.assertRaises(ValueError):
             select_route([self.url], "wrong-controller")
+        config["hosts"]["alpha"].update(routes=["http://127.0.0.1:1", self.url],
+                                          controller_identity="expected-controller")
+        self.call("config", config, method="PUT")
+        run_agent(self.url, token, self.root, self.root / "placed.json", 1, once=True,
+                  routes=[self.url], identity="expected-controller")
+        self.assertEqual(self.call("state")["status"]["alpha"]["route"], self.url)
+        self.assertEqual(self.call("state")["config"]["hosts"]["alpha"]["routes"], config["hosts"]["alpha"]["routes"])
+        config["hosts"]["alpha"]["routes"] = ["https://example.org/path"]
+        with self.assertRaises(HTTPError):
+            self.call("config", config, method="PUT")
 
     def test_selected_model_mirrors_with_integrity(self):
         self.controller.artifact_host = "alpha"

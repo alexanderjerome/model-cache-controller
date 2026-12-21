@@ -235,7 +235,8 @@ class Controller:
                 job.update(state="done" if result["ok"] else "failed",
                            detail=str(result.get("detail", ""))[:1000])
         self.state["status"][host] = {"seen": time.time(), "models": models,
-                                      "error": str(body.get("error", ""))[:1000]}
+                                      "error": str(body.get("error", ""))[:1000],
+                                      "route": str(body.get("route", ""))[:256]}
         # Limit history while retaining pending operations and recent outcomes.
         finished = [key for key, job in self.state["jobs"].items() if job["state"] != "queued"]
         for key in finished[:-250]:

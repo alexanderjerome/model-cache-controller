@@ -6,6 +6,8 @@
 - Rippy runs a secondary controller and a client of Scribbitt. Its local clients (Dumpy, the Mac mini, and other lab hosts) talk to Rippy, not across the WAN. Rippy mirrors only models explicitly selected for replication. Its existing `llm-cold` Olah cache is not a durable mirror and must not be treated as the sole copy of model bytes.
 - The laptop is a client of Rippy over Tailscale. Local hosts prefer Rippy's LAN address. Rippy prefers Scribbitt's direct Tailscale address. Multiple routes belong to a single paired environment identity; a route change must not create a new identity or silently fall back to a different controller.
 
+Controller host JSON accepts `routes` (preferred URL order) and `controller_identity` for each host. After an authenticated check-in, the client adopts those routes and identity for subsequent check-ins; CLI routes remain the bootstrap fallback. The UI shows configured routes and the last active route.
+
 ## Connection and replication contract
 
 Pairing URLs contain a short-lived, one-use code. Redeeming the code exchanges it for a revocable, scoped, long-lived machine credential. Persist only a credential hash on the controller, and keep the client's credential out of the Nix store. A preset pairing code must be supplied from a runtime secret, never a world-readable Nix option or generated configuration file. The UI and JSON export show the connection, its routes, role, and status without exposing secrets. Controller startup merges declarative defaults into persisted state rather than replacing operator edits.

@@ -80,6 +80,9 @@ function render() {
     title.append(el("span", recent ? "Seen recently" : "No recent check-in", recent ? "pill" : "pill offline"));
     card.append(title, el("code", (config.directories || [config.directory]).join(" · ")),
       el("p", config.idle_seconds ? `Idle retention · ${config.idle_seconds}s` : "Manual removal"));
+    if (config.controller_identity) card.append(el("p", `Controller identity · ${config.controller_identity}`));
+    if (config.routes?.length) card.append(el("p", `Preferred routes · ${config.routes.join(" → ")}`));
+    if (reported?.route) card.append(el("p", `Active route · ${reported.route}`));
     if (reported?.error) card.append(el("p", reported.error));
     const models = el("div");
     for (const [key, model] of Object.entries(reported?.models || {})) {

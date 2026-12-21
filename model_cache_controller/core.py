@@ -45,7 +45,7 @@ def validate_config(config):
     for name, host in config["hosts"].items():
         if not HOST.fullmatch(name) or not isinstance(host, dict):
             raise ValueError("Invalid host")
-        if set(host) - {"directory", "idle_seconds", "ollama_url", "hf_endpoint", "directories"}:
+        if set(host) - {"directory", "idle_seconds", "ollama_url", "hf_endpoint", "directories", "routes", "controller_identity"}:
             raise ValueError(f"Unknown setting for {name}")
         directory = host.get("directory")
         if (not isinstance(directory, str) or not Path(directory).is_absolute()
@@ -69,6 +69,21 @@ def validate_config(config):
                 url = urlsplit(host[key])
                 if url.scheme not in ("http", "https") or not url.hostname or url.username or url.query or url.fragment:
                     raise ValueError(f"{name}: invalid {key}")
+        if "routes" in host:
+            routes = host["routes"]
+            if (not isinstance(routes, list) or not routes or len(routes) > 8
+                    or len(set(map(str, routes))) != len(routes)):
+                raise ValueError(f"{name}: routes must be a nonempty list of distinct URLs")
+            for route in routes:
+                if not isinstance(route, str):
+                    raise ValueError(f"{name}: invalid route")
+                url = urlsplit(route)
+                if (url.scheme not in ("http", "https") or not url.hostname or url.username
+                        or url.password or url.path not in ("", "/") or url.query or url.fragment):
+                    raise ValueError(f"{name}: invalid route")
+        if "controller_identity" in host and (not isinstance(host["controller_identity"], str)
+                or not HOST.fullmatch(host["controller_identity"])):
+            raise ValueError(f"{name}: invalid controller identity")
     return config
 
 
