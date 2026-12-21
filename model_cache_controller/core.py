@@ -45,13 +45,19 @@ def validate_config(config):
     for name, host in config["hosts"].items():
         if not HOST.fullmatch(name) or not isinstance(host, dict):
             raise ValueError("Invalid host")
-        if set(host) - {"directory", "idle_seconds", "ollama_url", "hf_endpoint"}:
+        if set(host) - {"directory", "idle_seconds", "ollama_url", "hf_endpoint", "directories"}:
             raise ValueError(f"Unknown setting for {name}")
         directory = host.get("directory")
         if (not isinstance(directory, str) or not Path(directory).is_absolute()
                 or ".." in Path(directory).parts
                 or Path(directory).parent == Path(directory)):
             raise ValueError(f"{name} requires an absolute cache directory below the filesystem root")
+        directories = host.get("directories", [directory])
+        if (not isinstance(directories, list) or not directories or any(
+                not isinstance(item, str) or not Path(item).is_absolute() or ".." in Path(item).parts
+                or Path(item).parent == Path(item) for item in directories)
+                or len(set(directories)) != len(directories) or directory not in directories):
+            raise ValueError(f"{name}: directories must include the primary directory and contain absolute paths")
         ttl = host.get("idle_seconds", 0)
         if type(ttl) is not int or ttl < 0:
             raise ValueError(f"{name}: idle_seconds must be a nonnegative integer")

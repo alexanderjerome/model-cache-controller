@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 from pathlib import Path
+import hashlib
 import secrets
 import threading
 import time
@@ -16,15 +17,45 @@ from .search import search
 
 
 class Controller:
-    def __init__(self, state_path, config, admin_token, identity_header):
+    def __init__(self, state_path, config, admin_token, identity_header, artifact_host=None, identity=None):
         self.path = state_path
         self.lock = threading.Lock()
         self.state = read_json(state_path, {"config": {"hosts": {}}, "tokens": {}, "jobs": {}, "status": {}})
+        self.state.setdefault("pairings", {})
         if config is not None:
             self.apply_config(config)
             write_json(self.path, self.state)
         self.admin_hash = digest(admin_token) if admin_token else None
         self.identity_header = identity_header
+        self.artifact_host = artifact_host
+        self.identity = identity
+
+    def artifact(self, source, key, path, headers):
+        role, host = self.authorize(headers)
+        if source != self.artifact_host or role not in ("admin", "client"):
+            return None
+        if role == "client" and not any(job["host"] == host and job["key"] == key
+                and job["action"] == "add" and job.get("mirror_from") == source
+                and job["state"] == "queued" for job in self.state["jobs"].values()):
+            return None
+        config = self.state["config"]["hosts"].get(source)
+        if config is None:
+            return None
+        weights = next((candidate for directory in config.get("directories", [config["directory"]])
+                        if (candidate := Path(directory) / ".model-cache-controller" / digest(key) / "weights").is_dir()
+                        and not candidate.is_symlink()), None)
+        if weights is None:
+            return None
+        receipt = read_json(weights.parent / "model.json", None)
+        if (weights.is_symlink() or not weights.is_dir() or not isinstance(receipt, dict)
+                or receipt.get("key") != key or receipt.get("pending")):
+            return None
+        if not path:
+            return weights
+        target = weights / path
+        if not target.resolve().is_relative_to(weights.resolve()) or not target.is_file():
+            return None
+        return target
 
     def authorize(self, headers):
         token = headers.get("Authorization", "")
@@ -47,6 +78,8 @@ class Controller:
         self.state["tokens"] = {name: row for name, row in self.state["tokens"].items()
                                 if row["host"] in hosts}
         self.state["status"] = {host: row for host, row in self.state["status"].items() if host in hosts}
+        self.state["pairings"] = {key: row for key, row in self.state["pairings"].items()
+                                  if row["host"] in hosts}
         for job in self.state["jobs"].values():
             if job["state"] == "queued" and job["host"] not in hosts:
                 job.update(state="cancelled", detail="Host removed")
@@ -68,6 +101,20 @@ class Controller:
                 raise
 
     def dispatch(self, method, route, payload, headers):
+        if route == "/api/pair" and method == "POST":
+            code = payload.get("code")
+            if not isinstance(code, str) or len(code) > 256:
+                return 400, {"error": "Invalid pairing code"}
+            hashed = digest(code)
+            record = self.state["pairings"].get(hashed)
+            if record is None or record["expires"] < time.time():
+                return 401, {"error": "Pairing code expired or unknown"}
+            if record["name"] in self.state["tokens"]:
+                return 409, {"error": "Pairing name already has a token"}
+            del self.state["pairings"][hashed]
+            token = secrets.token_urlsafe(32)
+            self.state["tokens"][record["name"]] = {"host": record["host"], "hash": digest(token)}
+            return self.save({"host": record["host"], "token": token})
         role, host = self.authorize(headers)
         if role is None:
             return 401, {"error": "Sign in or provide an API token"}
@@ -87,16 +134,37 @@ class Controller:
                     except ValueError:
                         continue
                 host["models"] = valid
+            state.pop("pairings", None)
             return 200, {**state, "tokens": tokens}
         if route == "/api/config" and method == "PUT":
             self.apply_config(payload)
+        elif route == "/api/pairings" and method == "POST":
+            name, chosen = payload.get("name"), payload.get("host")
+            if (not isinstance(name, str) or not HOST.fullmatch(name)
+                    or not isinstance(chosen, str) or chosen not in self.state["config"]["hosts"]):
+                raise ValueError("Use a valid pairing name and configured host")
+            if name in self.state["tokens"] or any(row["name"] == name for row in self.state["pairings"].values()):
+                return 409, {"error": "Pairing name already exists"}
+            self.state["pairings"] = {key: row for key, row in self.state["pairings"].items()
+                                      if row["expires"] >= time.time()}
+            code = payload.get("secret")
+            if code is None:
+                code = secrets.token_urlsafe(32)
+            elif not isinstance(code, str) or len(code) < 16 or len(code) > 256:
+                raise ValueError("Pairing secret must be 16 to 256 characters")
+            if digest(code) in self.state["pairings"]:
+                raise ValueError("Pairing secret already in use")
+            expires = time.time() + 300
+            self.state["pairings"][digest(code)] = {"name": name, "host": chosen, "expires": expires}
+            return self.save({"code": code, "expires": expires})
         elif route == "/api/tokens" and method == "POST":
             name, chosen = payload.get("name"), payload.get("host")
             if (not isinstance(name, str) or not HOST.fullmatch(name)
                     or not isinstance(chosen, str) or chosen not in self.state["config"]["hosts"]):
                 raise ValueError("Use a valid token name and configured host")
-            if name in self.state["tokens"]:
-                return 409, {"error": "Revoke the existing token before reusing its name"}
+            if name in self.state["tokens"] or any(
+                    row["name"] == name for row in self.state["pairings"].values()):
+                return 409, {"error": "Token or pairing name already exists"}
             token = secrets.token_urlsafe(32)
             self.state["tokens"][name] = {"host": chosen, "hash": digest(token)}
             return self.save({"name": name, "token": token})
@@ -122,10 +190,18 @@ class Controller:
         if action not in ("add", "remove", "touch"):
             raise ValueError("Unknown operation")
         key = model_key(body.get("provider"), body.get("model"))
+        directory = body.get("directory")
+        configured = self.state["config"]["hosts"][host]
+        if directory is not None and directory not in configured.get("directories", [configured["directory"]]):
+            raise ValueError("Choose a configured cache directory")
+        include = body.get("include", [])
+        mirror_from = body.get("mirror_from")
+        if mirror_from is not None and (action != "add" or not key.startswith("huggingface:")
+                or include or mirror_from == host or mirror_from != self.artifact_host):
+            raise ValueError("Choose a local artifact source for a Hugging Face add")
         for job in self.state["jobs"].values():
             if job["host"] == host and job["key"] == key and job["state"] == "queued":
                 raise ValueError("An operation for this model is already queued")
-        include = body.get("include", [])
         if (not isinstance(include, list) or len(include) > 20 or any(
                 not isinstance(pattern, str) or not pattern or len(pattern) > 200 or
                 pattern.startswith("/") or ".." in pattern.split("/") for pattern in include)):
@@ -135,6 +211,10 @@ class Controller:
         identifier = secrets.token_hex(12)
         job = {"id": identifier, "host": host, "key": key, "action": action,
                "state": "queued", "created": time.time(), "include": include}
+        if mirror_from is not None:
+            job["mirror_from"] = mirror_from
+        if directory is not None:
+            job["directory"] = directory
         self.state["jobs"][identifier] = job
         return job
 
@@ -195,11 +275,40 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         route = urlsplit(self.path)
         if self.command == "GET" and route.path == "/health":
-            self.respond(200, {"ok": True})
+            self.respond(200, {"ok": True, "identity": self.controller.identity})
             return
-        if self.command == "GET" and route.path in ASSETS:
-            name, mime = ASSETS[route.path]
+        if self.command == "GET" and (route.path in ASSETS or route.path == "/pair"):
+            name, mime = ASSETS.get(route.path, ASSETS["/"])
             self.respond(200, Path(__file__).with_name(name).read_bytes(), mime)
+            return
+        if self.command == "GET" and route.path == "/api/mirror":
+            query = parse_qs(route.query)
+            source = query.get("source", [""])[0]
+            key = query.get("key", [""])[0]
+            path = query.get("path", [""])[0]
+            with self.controller.lock:
+                target = self.controller.artifact(source, key, path, self.headers)
+            if target is None:
+                self.respond(404, {"error": "Mirror artifact unavailable"})
+            elif not path:
+                files = []
+                for file in sorted(target.rglob("*")):
+                    if file.is_symlink() or not file.is_file():
+                        continue
+                    with file.open("rb") as stream:
+                        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+                    files.append({"path": str(file.relative_to(target)), "size": file.stat().st_size,
+                                  "sha256": checksum})
+                self.respond(200, {"files": files})
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(target.stat().st_size))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                with target.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        self.wfile.write(chunk)
             return
         try:
             body = {}

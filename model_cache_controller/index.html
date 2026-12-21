@@ -20,7 +20,7 @@
     <button data-view="inventory" aria-current="page">Hosts</button>
     <button data-view="discover">Find models</button>
     <button data-view="configuration">Configuration</button>
-    <button data-view="access">Client tokens</button>
+    <button data-view="access">Connections</button>
   </nav>
   <section id="inventory" class="view">
     <div id="hosts"></div>
@@ -39,6 +39,8 @@
       <label>Registry<select name="provider"><option value="huggingface">Hugging Face</option><option value="ollama">Ollama</option></select></label>
       <label>Model<input name="model" required placeholder="org/model or name:tag"></label>
       <label>HF file patterns<textarea name="include" class="patterns" rows="2" placeholder="Optional, one glob per line"></textarea></label>
+      <label>Cache directory<input name="directory" placeholder="Optional configured directory"></label>
+      <label>Mirror from host<input name="mirror_from" placeholder="Optional, staged source on this controller"></label>
       <button>Stage model</button>
     </form>
   </section>
@@ -51,7 +53,14 @@
     </form>
   </section>
   <section id="access" class="view panel" hidden>
-    <h2>Client tokens</h2>
+    <h2>Pair a client</h2>
+    <form id="pairing">
+      <label>Host<select name="host" class="host-select" required></select></label>
+      <label>Connection name<input name="name" required pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]{0,63}" placeholder="host-client"></label>
+      <button>Create pairing link</button>
+    </form>
+    <label id="pairing-link" hidden>One-use link (expires in five minutes)<input readonly></label>
+    <h2>Legacy client tokens</h2>
     <p>Each token connects a single host. Copy the token when it is created.</p>
     <form id="mint">
       <label>Host<select name="host" class="host-select" required></select></label>
@@ -60,6 +69,12 @@
     </form>
     <label id="minted" hidden>New token<input readonly></label>
     <div id="tokens"></div>
+  </section>
+  <section id="pair-result" class="view panel" hidden>
+    <h2>Client paired</h2>
+    <p>Copy this credential into a protected file on the client. It is shown only once.</p>
+    <label>Controller URL<input id="paired-url" readonly></label>
+    <label>Credential<input id="paired-token" readonly></label>
   </section>
 </main>
 </body>

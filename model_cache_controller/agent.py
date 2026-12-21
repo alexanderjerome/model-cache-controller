@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import logging
 import os
 from pathlib import Path
@@ -9,8 +10,10 @@ import subprocess
 import threading
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, build_opener
 
-from .core import digest, inventory_record, model_key, read_json, request, write_json
+from .core import NoRedirect, digest, inventory_record, model_key, read_json, request, write_json
 
 
 @contextmanager
@@ -27,12 +30,24 @@ class Cache:
         allowed = root.resolve()
         if allowed == Path("/") or not self.root.is_relative_to(allowed):
             raise ValueError("Configured cache directory is outside the client's allowed root")
-        self.work = self.root / ".model-cache-controller"
-        if self.work.is_symlink():
+        self.roots = [Path(directory).resolve() for directory in config.get("directories", [config["directory"]])]
+        if any(path == Path("/") or not path.is_relative_to(allowed) for path in self.roots):
+            raise ValueError("Configured cache directory is outside the client's allowed root")
+        self.works = [path / ".model-cache-controller" for path in self.roots]
+        if any(path.is_symlink() for path in self.works):
             raise ValueError("Managed cache directory must not be a symlink")
+        self.work = self.works[0]
         self.config = config
 
-    def folder(self, key):
+    def folder(self, key, directory=None):
+        if directory is not None:
+            path = Path(directory).resolve()
+            if path not in self.roots:
+                raise ValueError("Choose a configured cache directory")
+            return path / ".model-cache-controller" / digest(key)
+        for work in self.works:
+            if (work / digest(key) / "model.json").exists():
+                return work / digest(key)
         return self.work / digest(key)
 
     def receipt(self, key):
@@ -40,16 +55,17 @@ class Cache:
 
     def inventory(self):
         models = {}
-        for path in self.work.glob("*/model.json"):
-            try:
-                record = read_json(path, {})
-                key = record["key"]
-                if path == self.receipt(key):
-                    models[key] = inventory_record(key, record)
-            except FileNotFoundError:
-                continue
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                logging.warning("Ignoring invalid cache receipt %s: %s", path, exc)
+        for work in self.works:
+            for path in work.glob("*/model.json"):
+                try:
+                    record = read_json(path, {})
+                    key = record["key"]
+                    if path == self.receipt(key):
+                        models[key] = inventory_record(key, record)
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    logging.warning("Ignoring invalid cache receipt %s: %s", path, exc)
         return models
 
     def ollama_env(self):
@@ -62,16 +78,52 @@ class Cache:
         result = request(env["OLLAMA_HOST"].rstrip("/") + "/api/ps")
         return any(name in (model.get("model"), model.get("name")) for model in result["models"])
 
-    def add(self, key, provider, model, include):
+    def add(self, key, provider, model, include, mirror=None, token=None, directory=None):
         previous = read_json(self.receipt(key), None)
         if previous:
+            if directory is not None and self.folder(key, directory) != self.folder(key):
+                raise ValueError("Remove the current copy before changing its directory")
             if previous.get("include", []) != include:
                 raise ValueError("Remove the current copy before changing its file selection")
             if not previous.get("pending"):
                 return
-        folder = self.folder(key)
+        folder = self.folder(key, directory)
         folder.mkdir(parents=True, exist_ok=True)
-        if provider == "huggingface":
+        if mirror:
+            if provider != "huggingface" or not token:
+                raise ValueError("Mirroring requires a paired Hugging Face client")
+            address = mirror["url"].rstrip("/") + "/api/mirror"
+            base = {"source": mirror["source"], "key": key}
+            manifest = request(address + "?" + urlencode(base), token=token)
+            temporary = folder / "weights.partial"
+            if temporary.exists():
+                shutil.rmtree(temporary)
+            temporary.mkdir()
+            for item in manifest["files"]:
+                relative = Path(item["path"])
+                if (relative.is_absolute() or ".." in relative.parts or not relative.parts
+                        or type(item["size"]) is not int or item["size"] < 0
+                        or not isinstance(item["sha256"], str) or len(item["sha256"]) != 64):
+                    raise ValueError("Invalid mirror manifest")
+                target = temporary / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                checksum = hashlib.sha256()
+                fetched = 0
+                link = address + "?" + urlencode({**base, "path": str(relative)})
+                with build_opener(NoRedirect()).open(Request(link, headers={"Authorization": f"Bearer {token}"}), timeout=60) as stream:
+                    with target.open("wb") as file:
+                        while chunk := stream.read(1024 * 1024):
+                            file.write(chunk)
+                            checksum.update(chunk)
+                            fetched += len(chunk)
+                if fetched != item["size"] or checksum.hexdigest() != item["sha256"]:
+                    raise ValueError("Mirror artifact failed integrity verification")
+            path = folder / "weights"
+            if path.exists():
+                shutil.rmtree(path)
+            temporary.rename(path)
+            location = str(path)
+        elif provider == "huggingface":
             # hf manages resumable downloads and publishes files inside this managed directory.
             env = os.environ.copy()
             if self.config.get("hf_endpoint"):
@@ -85,17 +137,17 @@ class Cache:
             location = str(path)
         else:
             env = self.ollama_env()
-            write_json(self.receipt(key), {"key": key, "location": model, "last_used": time.time(),
+            write_json(folder / "model.json", {"key": key, "location": model, "last_used": time.time(),
                                            "include": include, "pending": True})
             subprocess.run(["ollama", "pull", model], env=env, check=True,
                            stdout=subprocess.DEVNULL, timeout=21600)
             location = model
-        write_json(self.receipt(key), {"key": key, "location": location, "last_used": time.time(), "include": include})
+        write_json(folder / "model.json", {"key": key, "location": location, "last_used": time.time(), "include": include})
 
     def detach(self, key):
         folder = self.folder(key)
         if folder.exists():
-            folder.rename(self.work / (".removed-" + secrets.token_hex(12)))
+            folder.rename(folder.parent / (".removed-" + secrets.token_hex(12)))
 
     def remove(self, key, provider, model):
         if provider == "ollama" and self.receipt(key).exists():
@@ -110,13 +162,14 @@ class Cache:
         self.detach(key)
 
     def clean_removed(self):
-        for directory in self.work.glob(".removed-*"):
-            try:
-                shutil.rmtree(directory)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                logging.warning("Could not clean detached cache directory: %s", exc)
+        for work in self.works:
+            for directory in work.glob(".removed-*"):
+                try:
+                    shutil.rmtree(directory)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    logging.warning("Could not clean detached cache directory: %s", exc)
 
     def touch(self, key):
         path = self.receipt(key)
@@ -127,7 +180,7 @@ class Cache:
         write_json(path, receipt)
         return receipt["location"]
 
-    def operation(self, job):
+    def operation(self, job, url=None, token=None):
         provider, model = job["key"].split(":", 1)
         key = model_key(provider, model)
         action = job["action"]
@@ -135,7 +188,8 @@ class Cache:
             if action == "touch":
                 self.touch(key)
             elif action == "add":
-                self.add(key, provider, model, job.get("include", []))
+                mirror = {"url": url, "source": job["mirror_from"]} if job.get("mirror_from") else None
+                self.add(key, provider, model, job.get("include", []), mirror, token, job.get("directory"))
             elif action == "remove":
                 self.remove(key, provider, model)
             else:
@@ -185,8 +239,19 @@ def retention_worker(root, policy_path, interval, stop):
         stop.wait(interval)
 
 
-def run_agent(url, token, root, state, interval, once=False):
-    address = url.rstrip("/") + "/api/client"
+def select_route(routes, identity=None):
+    for url in routes:
+        try:
+            health = request(url.rstrip("/") + "/health", timeout=5)
+            if health.get("ok") and (identity is None or health.get("identity") == identity):
+                return url.rstrip("/")
+        except (OSError, ValueError, URLError):
+            continue
+    raise ValueError("No reachable controller route with the requested identity")
+
+
+def run_agent(url, token, root, state, interval, once=False, routes=None, identity=None):
+    routes = routes or [url]
     policy_path = state.with_suffix(".policy.json")
     policy = read_json(policy_path, None)
     cache = Cache(root, policy) if policy is not None else None
@@ -200,6 +265,8 @@ def run_agent(url, token, root, state, interval, once=False):
         try:
             while True:
                 try:
+                    selected = select_route(routes, identity) if routes != [url] or identity else url.rstrip("/")
+                    address = selected + "/api/client"
                     outbox = read_json(state, {})
                     reply = request(address, token=token, payload={
                         "models": cache.inventory() if cache else {}, "results": outbox, "error": error,
@@ -210,7 +277,7 @@ def run_agent(url, token, root, state, interval, once=False):
                     error = ""
                     for job in reply["jobs"]:
                         try:
-                            cache.operation(job)
+                            cache.operation(job, selected, token)
                             result = {"ok": True}
                         except (ValueError, OSError, subprocess.SubprocessError, URLError) as exc:
                             result = {"ok": False, "detail": str(exc)}

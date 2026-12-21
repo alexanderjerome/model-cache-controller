@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from model_cache_controller.agent import Cache, lock, retention_worker, run_agent
+from model_cache_controller.agent import Cache, lock, retention_worker, run_agent, select_route
 from model_cache_controller.controller import Controller, Handler
 from model_cache_controller.core import digest, model_key, request, write_json
 from model_cache_controller.search import OllamaCatalog
@@ -34,6 +34,75 @@ class IntegrationTest(unittest.TestCase):
 
     def call(self, route, body=None, token="admin", method=None):
         return request(self.url + "/api/" + route, token=token, payload=body, method=method)
+
+    def test_pairing_is_one_use_and_host_scoped(self):
+        minted = self.call("pairings", {"host": "alpha", "name": "alpha-paired"})
+        self.assertNotIn("pairings", self.call("state"))
+        credential = self.call("pair", {"code": minted["code"]}, token=None)
+        self.assertEqual(credential["host"], "alpha")
+        self.assertEqual(self.call("client", {}, credential["token"])["jobs"], [])
+        with self.assertRaises(HTTPError) as error:
+            self.call("pair", {"code": minted["code"]}, token=None)
+        self.assertEqual(error.exception.code, 401)
+        with self.assertRaises(HTTPError) as error:
+            self.call("state", token=credential["token"])
+        self.assertEqual(error.exception.code, 403)
+        self.assertEqual(self.call("state")["tokens"]["alpha-paired"], {"host": "alpha"})
+
+    def test_preset_pairing_secret(self):
+        secret = "chosen-secret-value-12345"
+        minted = self.call("pairings", {"host": "alpha", "name": "preset", "secret": secret})
+        self.assertEqual(minted["code"], secret)
+        with self.assertRaises(HTTPError):
+            self.call("pairings", {"host": "beta", "name": "duplicate", "secret": secret})
+        self.assertEqual(self.call("pair", {"code": secret}, token=None)["host"], "alpha")
+        with self.assertRaises(HTTPError):
+            self.call("pair", {"code": secret}, token=None)
+
+    def test_per_model_directory_and_route_identity(self):
+        alternate = str(self.root / "alternate")
+        config = {"hosts": {"alpha": {"directory": self.cfg["hosts"]["alpha"]["directory"],
+                                      "directories": [self.cfg["hosts"]["alpha"]["directory"], alternate]}}}
+        self.call("config", config, method="PUT")
+        token = self.call("tokens", {"host": "alpha", "name": "placed"})["token"]
+        job = self.call("jobs", {"host": "alpha", "provider": "huggingface", "model": "org/model",
+                                 "action": "add", "directory": alternate})
+        with self.assertRaises(HTTPError):
+            self.call("jobs", {"host": "alpha", "provider": "huggingface", "model": "org/other",
+                               "action": "add", "directory": str(self.root / "wrong")})
+        def fake_hf(args, **kwargs):
+            target = Path(args[args.index("--local-dir") + 1])
+            target.mkdir(parents=True)
+            (target / "model.gguf").write_bytes(b"data")
+        with patch("model_cache_controller.agent.subprocess.run", side_effect=fake_hf):
+            run_agent(self.url, token, self.root, self.root / "placed.json", 1, once=True)
+        cache = Cache(self.root, config["hosts"]["alpha"])
+        self.assertEqual(cache.folder(job["key"]).parent.parent, Path(alternate))
+        self.assertIn(job["key"], cache.inventory())
+        self.controller.identity = "expected-controller"
+        self.assertEqual(select_route(["http://127.0.0.1:1", self.url], "expected-controller"), self.url)
+        with self.assertRaises(ValueError):
+            select_route([self.url], "wrong-controller")
+
+    def test_selected_model_mirrors_with_integrity(self):
+        self.controller.artifact_host = "alpha"
+        key = model_key("huggingface", "org/model")
+        source = Cache(self.root, self.cfg["hosts"]["alpha"])
+        weights = source.folder(key) / "weights"
+        weights.mkdir(parents=True)
+        (weights / "model.gguf").write_bytes(b"GGUF")
+        write_json(source.receipt(key), {"key": key, "location": str(weights), "last_used": time.time()})
+        credential = self.call("pair", {"code": self.call("pairings", {
+            "host": "beta", "name": "beta-mirror"})["code"]}, token=None)["token"]
+        with self.assertRaises(HTTPError) as error:
+            self.call("mirror?source=alpha&key=huggingface%3Aorg%2Fmodel", token=credential)
+        self.assertEqual(error.exception.code, 404)
+        queued = self.call("jobs", {"host": "beta", "provider": "huggingface", "model": "org/model",
+                                    "action": "add", "mirror_from": "alpha"})
+        run_agent(self.url, credential, self.root, self.root / "beta-client.json", 1, once=True)
+        destination = Cache(self.root, self.cfg["hosts"]["beta"])
+        self.assertEqual((destination.folder(key) / "weights" / "model.gguf").read_bytes(), b"GGUF")
+        self.assertEqual(self.call("state")["jobs"][queued["id"]]["state"], "done")
 
     def test_cli_agent_cache_and_expiry(self):
         token_path = self.root / "admin-token"

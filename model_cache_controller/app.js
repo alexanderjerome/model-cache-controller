@@ -61,9 +61,10 @@ function empty(container, label) {
   if (!container.children.length) container.append(el("p", label));
 }
 
-async function operation(host, key, action, include = []) {
+async function operation(host, key, action, include = [], mirrorFrom = null, directory = null) {
   const separator = key.indexOf(":");
-  await api("jobs", "POST", {host, provider: key.slice(0, separator), model: key.slice(separator + 1), action, include});
+  await api("jobs", "POST", {host, provider: key.slice(0, separator), model: key.slice(separator + 1), action, include,
+    mirror_from: mirrorFrom || null, directory: directory || null});
   await refresh();
   notice(`Queued ${action} on ${host}.`);
 }
@@ -77,7 +78,7 @@ function render() {
     const card = el("article", undefined, "host");
     const title = el("h2", name);
     title.append(el("span", recent ? "Seen recently" : "No recent check-in", recent ? "pill" : "pill offline"));
-    card.append(title, el("code", config.directory),
+    card.append(title, el("code", (config.directories || [config.directory]).join(" · ")),
       el("p", config.idle_seconds ? `Idle retention · ${config.idle_seconds}s` : "Manual removal"));
     if (reported?.error) card.append(el("p", reported.error));
     const models = el("div");
@@ -151,12 +152,17 @@ form("#config", async data => {
   notice("Configuration applied.");
 });
 form("#stage", data => operation(data.host, `${data.provider}:${data.model}`, "add",
-  data.include.split(/\r?\n/).map(pattern => pattern.trim()).filter(Boolean)));
+  data.include.split(/\r?\n/).map(pattern => pattern.trim()).filter(Boolean), data.mirror_from.trim(), data.directory.trim()));
 form("#mint", async data => {
   const result = await api("tokens", "POST", data);
   one("#minted input").value = result.token;
   one("#minted").hidden = false;
   await refresh();
+});
+form("#pairing", async data => {
+  const result = await api("pairings", "POST", data);
+  one("#pairing-link input").value = `${location.origin}/pair#${result.code}`;
+  one("#pairing-link").hidden = false;
 });
 form("#search", async data => {
   const results = one("#results");
@@ -194,4 +200,16 @@ one("#export").onclick = () => {
   link.click();
   URL.revokeObjectURL(url);
 };
-perform(null, refresh);
+if (location.pathname === "/pair") {
+  const code = location.hash.slice(1);
+  history.replaceState(null, "", "/pair");
+  one("main nav").hidden = true;
+  for (const page of all(".view")) page.hidden = true;
+  if (code) perform(null, async () => {
+    const result = await api("pair", "POST", {code});
+    one("#paired-url").value = location.origin;
+    one("#paired-token").value = result.token;
+    one("#pair-result").hidden = false;
+  });
+  else notice("Pairing code missing.");
+} else perform(null, refresh);
