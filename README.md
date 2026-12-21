@@ -23,6 +23,8 @@ Write an administrator token to a mode-0600 file. Create a configuration JSON:
     "gpu-a": {
       "directory": "/var/lib/model-cache",
       "directories": ["/var/lib/model-cache", "/mnt/fast-models"],
+      "max_cache_bytes": 1099511627776,
+      "min_free_bytes": 107374182400,
       "idle_seconds": 604800,
       "hf_endpoint": "http://model-mirror.example.internal:8090",
       "ollama_url": "http://127.0.0.1:11434"
@@ -32,6 +34,8 @@ Write an administrator token to a mode-0600 file. Create a configuration JSON:
 ```
 
 Only `directory` is required. Optional `directories` lists allowed model locations and must include `directory`, which remains the default. The client `--root` must contain every listed path. Use `idle_seconds: 0` to disable automatic eviction. Leave out `hf_endpoint` to use the default Hugging Face endpoint, or set it to an Olah mirror backed by the central storage volume. Ollama uses its native registry protocol. Set `ollama_url` to the dedicated **local** Ollama service on clients that stage Ollama models.
+
+Optional `max_cache_bytes` caps a host's managed model weights across its configured directories; `min_free_bytes` reserves space on the selected directory's filesystem. The client checks estimated download size before staging and rejects unknown sizes when either limit is set. It checks actual managed size and free space after Hugging Face or mirrored downloads, removing an over-budget download. Ollama estimates count toward the cache budget, but Ollama's shared blob storage may differ from the estimate; use a dedicated Ollama models directory and filesystem quota if a hard limit is required. The UI shows the client's reported managed usage and free space by directory. A model advertised by an inference runtime can be offered for on-demand download only when its estimated size fits these limits; a cache receipt alone does not prove that the runtime can serve it.
 
 ```sh
 model-cache --token-file admin.token serve --state ./state/controller.json --config hosts.json

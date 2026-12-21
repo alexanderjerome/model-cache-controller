@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, build_opener
 
 from .core import NoRedirect, digest, inventory_record, model_key, read_json, request, write_json
+from .search import download_size
 
 
 @contextmanager
@@ -78,6 +79,40 @@ class Cache:
         result = request(env["OLLAMA_HOST"].rstrip("/") + "/api/ps")
         return any(name in (model.get("model"), model.get("name")) for model in result["models"])
 
+    def managed_bytes(self):
+        files = sum(path.stat().st_size for work in self.works for path in work.rglob("*")
+                    if path.is_file() and not path.is_symlink())
+        estimates = sum(record.get("estimated_bytes", 0) for work in self.works
+                        for receipt in work.glob("*/model.json")
+                        if isinstance((record := read_json(receipt, {})), dict)
+                        and isinstance(record.get("key"), str) and record["key"].startswith("ollama:")
+                        and type(record.get("estimated_bytes")) is int and record["estimated_bytes"] >= 0)
+        return files + estimates
+
+    def storage_status(self):
+        return {"managed_bytes": self.managed_bytes(), "free_bytes": {
+            str(root): shutil.disk_usage(root).free for root in self.roots}}
+
+    def ensure_capacity(self, folder, expected_bytes):
+        if "max_cache_bytes" not in self.config and "min_free_bytes" not in self.config:
+            return
+        if type(expected_bytes) is not int or expected_bytes < 0:
+            raise ValueError("Model size is unknown; cannot enforce storage budget")
+        maximum = self.config.get("max_cache_bytes")
+        if maximum is not None and self.managed_bytes() + expected_bytes > maximum:
+            raise ValueError("Model exceeds this host's cache storage budget")
+        if shutil.disk_usage(folder.parent).free < expected_bytes + self.config.get("min_free_bytes", 0):
+            raise ValueError("Model would leave too little free disk space")
+
+    def ensure_within_budget(self, folder):
+        maximum = self.config.get("max_cache_bytes")
+        if maximum is not None and self.managed_bytes() > maximum:
+            shutil.rmtree(folder)
+            raise ValueError("Downloaded model exceeded this host's cache storage budget")
+        if shutil.disk_usage(folder.parent).free < self.config.get("min_free_bytes", 0):
+            shutil.rmtree(folder)
+            raise ValueError("Downloaded model exceeded this host's free-space reserve")
+
     def add(self, key, provider, model, include, mirror=None, token=None, directory=None):
         previous = read_json(self.receipt(key), None)
         if previous:
@@ -95,16 +130,23 @@ class Cache:
             address = mirror["url"].rstrip("/") + "/api/mirror"
             base = {"source": mirror["source"], "key": key}
             manifest = request(address + "?" + urlencode(base), token=token)
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), list):
+                raise ValueError("Invalid mirror manifest")
+            for item in manifest["files"]:
+                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                    raise ValueError("Invalid mirror manifest")
+                relative = Path(item["path"])
+                if (relative.is_absolute() or ".." in relative.parts or not relative.parts
+                        or type(item["size"]) is not int or item["size"] < 0
+                        or not isinstance(item["sha256"], str) or len(item["sha256"]) != 64):
+                    raise ValueError("Invalid mirror manifest")
+            self.ensure_capacity(folder, sum(item["size"] for item in manifest["files"]))
             temporary = folder / "weights.partial"
             if temporary.exists():
                 shutil.rmtree(temporary)
             temporary.mkdir()
             for item in manifest["files"]:
                 relative = Path(item["path"])
-                if (relative.is_absolute() or ".." in relative.parts or not relative.parts
-                        or type(item["size"]) is not int or item["size"] < 0
-                        or not isinstance(item["sha256"], str) or len(item["sha256"]) != 64):
-                    raise ValueError("Invalid mirror manifest")
                 target = temporary / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 checksum = hashlib.sha256()
@@ -124,6 +166,8 @@ class Cache:
             temporary.rename(path)
             location = str(path)
         elif provider == "huggingface":
+            if "max_cache_bytes" in self.config or "min_free_bytes" in self.config:
+                self.ensure_capacity(folder, download_size(provider, model, include))
             # hf manages resumable downloads and publishes files inside this managed directory.
             env = os.environ.copy()
             if self.config.get("hf_endpoint"):
@@ -136,13 +180,22 @@ class Cache:
                            stdout=subprocess.DEVNULL, timeout=21600)
             location = str(path)
         else:
+            estimated_bytes = None
+            if "max_cache_bytes" in self.config or "min_free_bytes" in self.config:
+                estimated_bytes = download_size(provider, model, include)
+                self.ensure_capacity(folder, estimated_bytes)
             env = self.ollama_env()
             write_json(folder / "model.json", {"key": key, "location": model, "last_used": time.time(),
                                            "include": include, "pending": True})
             subprocess.run(["ollama", "pull", model], env=env, check=True,
                            stdout=subprocess.DEVNULL, timeout=21600)
             location = model
-        write_json(folder / "model.json", {"key": key, "location": location, "last_used": time.time(), "include": include})
+        if provider == "huggingface":
+            self.ensure_within_budget(folder)
+        receipt = {"key": key, "location": location, "last_used": time.time(), "include": include}
+        if provider == "ollama" and estimated_bytes is not None:
+            receipt["estimated_bytes"] = estimated_bytes
+        write_json(folder / "model.json", receipt)
 
     def detach(self, key):
         folder = self.folder(key)
@@ -286,7 +339,7 @@ def run_agent(url, token, root, state, interval, once=False, routes=None, identi
                     outbox = read_json(state, {})
                     reply = request(address, token=token, direct=True, payload={
                         "models": cache.inventory() if cache else {}, "results": outbox, "error": error,
-                        "route": selected,
+                        "route": selected, "storage": cache.storage_status() if cache else {},
                     })
                     write_json(state, {})
                     cache = Cache(root, reply["config"])
@@ -317,7 +370,8 @@ def run_agent(url, token, root, state, interval, once=False, routes=None, identi
                     if once:
                         cache.reap()
                         request(address, token=token, direct=True, payload={"models": cache.inventory(),
-                                "results": read_json(state, {}), "error": "", "route": selected})
+                                "results": read_json(state, {}), "error": "", "route": selected,
+                                "storage": cache.storage_status()})
                         write_json(state, {})
                         return
                 except (OSError, ValueError, URLError) as exc:

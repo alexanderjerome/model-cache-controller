@@ -238,6 +238,17 @@ class Controller:
         results = body.get("results", {})
         if not isinstance(models, dict) or not isinstance(results, dict):
             raise ValueError("Expected model and result maps")
+        storage = body.get("storage", {})
+        if not isinstance(storage, dict):
+            raise ValueError("Invalid storage report")
+        if storage:
+            free = storage.get("free_bytes")
+            allowed = [str(Path(directory).resolve()) for directory in config.get("directories", [config["directory"]])]
+            if (type(storage.get("managed_bytes")) is not int
+                    or storage["managed_bytes"] < 0 or not isinstance(free, dict)
+                    or set(free) != set(allowed) or any(type(value) is not int or value < 0
+                                                        for value in free.values())):
+                raise ValueError("Invalid storage report")
         models = {key: inventory_record(key, row) for key, row in models.items()}
         for identifier, result in results.items():
             job = self.state["jobs"].get(identifier)
@@ -248,7 +259,8 @@ class Controller:
                            detail=str(result.get("detail", ""))[:1000])
         self.state["status"][host] = {"seen": time.time(), "models": models,
                                       "error": str(body.get("error", ""))[:1000],
-                                      "route": str(body.get("route", ""))[:256]}
+                                      "route": str(body.get("route", ""))[:256],
+                                      "storage": storage}
         # Limit history while retaining pending operations and recent outcomes.
         finished = [key for key, job in self.state["jobs"].items() if job["state"] != "queued"]
         for key in finished[:-250]:

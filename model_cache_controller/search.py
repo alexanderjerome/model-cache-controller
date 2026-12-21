@@ -1,4 +1,5 @@
 from html.parser import HTMLParser
+from fnmatch import fnmatch
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -24,6 +25,20 @@ def details(provider, model):
     manifest = request(f"https://registry.ollama.ai/v2/library/{name}/manifests/{tag}")
     size = sum(layer.get("size", 0) for layer in manifest.get("layers", []))
     return {"bytes": size or None, "parameters": None, "variant": tag}
+
+
+def download_size(provider, model, include):
+    if provider != "huggingface" or not include:
+        return details(provider, model)["bytes"]
+    row = request("https://huggingface.co/api/models/" + model + "?blobs=true")
+    selected = [file for file in row.get("siblings", []) if any(
+        fnmatch(file.get("rfilename", ""), pattern) for pattern in include)]
+    if not selected:
+        raise ValueError("No Hugging Face files match the selected patterns")
+    sizes = [file.get("size") or (file.get("lfs") or {}).get("size") for file in selected]
+    if any(type(size) is not int or size < 0 for size in sizes):
+        return None
+    return sum(sizes)
 
 
 class OllamaCatalog(HTMLParser):

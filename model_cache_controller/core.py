@@ -45,7 +45,7 @@ def validate_config(config):
     for name, host in config["hosts"].items():
         if not HOST.fullmatch(name) or not isinstance(host, dict):
             raise ValueError("Invalid host")
-        if set(host) - {"directory", "idle_seconds", "ollama_url", "hf_endpoint", "directories", "routes", "controller_identity"}:
+        if set(host) - {"directory", "idle_seconds", "ollama_url", "hf_endpoint", "directories", "routes", "controller_identity", "max_cache_bytes", "min_free_bytes"}:
             raise ValueError(f"Unknown setting for {name}")
         directory = host.get("directory")
         if (not isinstance(directory, str) or not Path(directory).is_absolute()
@@ -61,6 +61,9 @@ def validate_config(config):
         ttl = host.get("idle_seconds", 0)
         if type(ttl) is not int or ttl < 0:
             raise ValueError(f"{name}: idle_seconds must be a nonnegative integer")
+        for setting in ("max_cache_bytes", "min_free_bytes"):
+            if setting in host and (type(host[setting]) is not int or host[setting] < 0):
+                raise ValueError(f"{name}: {setting} must be a nonnegative integer")
         from urllib.parse import urlsplit
         for key in ("ollama_url", "hf_endpoint"):
             if key in host:

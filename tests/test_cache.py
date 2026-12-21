@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -15,7 +16,7 @@ from urllib.error import HTTPError
 from model_cache_controller.agent import Cache, lock, retention_worker, run_agent, select_route
 from model_cache_controller.controller import Controller, Handler
 from model_cache_controller.core import digest, model_key, request, write_json
-from model_cache_controller.search import OllamaCatalog, details
+from model_cache_controller.search import OllamaCatalog, details, download_size
 
 
 class IntegrationTest(unittest.TestCase):
@@ -79,6 +80,41 @@ class IntegrationTest(unittest.TestCase):
                 {"size": 200}, {"size": 10}]}) as remote:
             self.assertEqual(details("ollama", "llama3:8b")["bytes"], 210)
             remote.assert_called_once()
+        with patch("model_cache_controller.search.request", return_value={"siblings": [
+                {"rfilename": "model-Q4.gguf", "size": 100},
+                {"rfilename": "model-Q8.gguf", "size": 200}]}) as remote:
+            self.assertEqual(download_size("huggingface", "org/model", ["*Q4.gguf"]), 100)
+            remote.assert_called_once()
+
+    def test_storage_budget_rejects_oversized_download(self):
+        config = {"directory": str(self.root / "cache"), "max_cache_bytes": 8,
+                  "min_free_bytes": 0}
+        cache = Cache(self.root, config)
+        with patch("model_cache_controller.agent.download_size", return_value=9), \
+                patch("model_cache_controller.agent.subprocess.run") as download:
+            with self.assertRaisesRegex(ValueError, "storage budget"):
+                cache.add(model_key("huggingface", "org/model"), "huggingface", "org/model", [])
+            download.assert_not_called()
+        with patch("model_cache_controller.agent.download_size", return_value=4), \
+                patch("model_cache_controller.agent.subprocess.run") as download:
+            def write_too_much(args, **kwargs):
+                target = Path(args[args.index("--local-dir") + 1])
+                target.mkdir(parents=True)
+                (target / "weights.gguf").write_bytes(b"0123456789")
+            download.side_effect = write_too_much
+            with self.assertRaisesRegex(ValueError, "exceeded"):
+                cache.add(model_key("huggingface", "org/model"), "huggingface", "org/model", [])
+            self.assertNotIn(model_key("huggingface", "org/model"), cache.inventory())
+        with patch("model_cache_controller.agent.shutil.disk_usage", return_value=SimpleNamespace(free=5)):
+            with self.assertRaisesRegex(ValueError, "free disk space"):
+                cache.ensure_capacity(cache.folder(model_key("huggingface", "org/model")), 6)
+
+    def test_storage_budget_config_validation(self):
+        for value in (-1, True, "8"):
+            invalid = {"hosts": {"alpha": {"directory": str(self.root / "cache"),
+                                            "max_cache_bytes": value}}}
+            with self.assertRaises(HTTPError):
+                self.call("config", invalid, method="PUT")
 
     def test_per_model_directory_and_route_identity(self):
         alternate = str(self.root / "alternate")
@@ -110,6 +146,8 @@ class IntegrationTest(unittest.TestCase):
         run_agent(self.url, token, self.root, self.root / "placed.json", 1, once=True,
                   routes=[self.url], identity="expected-controller")
         self.assertEqual(self.call("state")["status"]["alpha"]["route"], self.url)
+        self.assertIn(str(Path(config["hosts"]["alpha"]["directory"]).resolve()),
+                      self.call("state")["status"]["alpha"]["storage"]["free_bytes"])
         self.assertEqual(self.call("state")["config"]["hosts"]["alpha"]["routes"], config["hosts"]["alpha"]["routes"])
         config["hosts"]["alpha"]["routes"] = ["https://example.org/path"]
         with self.assertRaises(HTTPError):

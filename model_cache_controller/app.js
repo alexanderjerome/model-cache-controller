@@ -87,6 +87,11 @@ function render() {
     if (config.controller_identity) card.append(el("p", `Controller identity · ${config.controller_identity}`));
     if (config.routes?.length) card.append(el("p", `Preferred routes · ${config.routes.join(" → ")}`));
     if (reported?.route) card.append(el("p", `Active route · ${reported.route}`));
+    if (config.max_cache_bytes !== undefined || config.min_free_bytes !== undefined) {
+      const managed = reported?.storage?.managed_bytes;
+      card.append(el("p", `Cache budget · ${config.max_cache_bytes === undefined ? "unlimited" : bytes(config.max_cache_bytes)} · used ${bytes(managed)} · free-space reserve ${bytes(config.min_free_bytes || 0)}`));
+    }
+    if (reported?.storage?.free_bytes) card.append(el("p", `Disk free · ${Object.entries(reported.storage.free_bytes).map(([path, size]) => `${path}: ${bytes(size)}`).join(" · ")}`));
     if (reported?.error) card.append(el("p", reported.error));
     const models = el("div");
     for (const [key, model] of Object.entries(reported?.models || {})) {
