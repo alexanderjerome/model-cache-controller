@@ -116,6 +116,12 @@ class IntegrationTest(unittest.TestCase):
             with self.assertRaises(HTTPError):
                 self.call("config", invalid, method="PUT")
 
+    def test_storage_report_before_cache_directory_exists(self):
+        cache = Cache(self.root, {"directory": str(self.root / "not-created")})
+        report = cache.storage_status()
+        self.assertEqual(report["managed_bytes"], 0)
+        self.assertGreater(report["free_bytes"][str(self.root / "not-created")], 0)
+
     def test_per_model_directory_and_route_identity(self):
         alternate = str(self.root / "alternate")
         config = {"hosts": {"alpha": {"directory": self.cfg["hosts"]["alpha"]["directory"],

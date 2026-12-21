@@ -82,16 +82,23 @@ class Cache:
     def managed_bytes(self):
         files = sum(path.stat().st_size for work in self.works for path in work.rglob("*")
                     if path.is_file() and not path.is_symlink())
-        estimates = sum(record.get("estimated_bytes", 0) for work in self.works
-                        for receipt in work.glob("*/model.json")
-                        if isinstance((record := read_json(receipt, {})), dict)
-                        and isinstance(record.get("key"), str) and record["key"].startswith("ollama:")
-                        and type(record.get("estimated_bytes")) is int and record["estimated_bytes"] >= 0)
+        estimates = 0
+        for work in self.works:
+            for receipt in work.glob("*/model.json"):
+                try:
+                    record = read_json(receipt, {})
+                    if (isinstance(record, dict) and isinstance(record.get("key"), str)
+                            and record["key"].startswith("ollama:")
+                            and type(record.get("estimated_bytes")) is int and record["estimated_bytes"] >= 0):
+                        estimates += record["estimated_bytes"]
+                except (OSError, ValueError):
+                    continue
         return files + estimates
 
     def storage_status(self):
         return {"managed_bytes": self.managed_bytes(), "free_bytes": {
-            str(root): shutil.disk_usage(root).free for root in self.roots}}
+            str(root): shutil.disk_usage(next(path for path in (root, *root.parents) if path.exists())).free
+            for root in self.roots}}
 
     def ensure_capacity(self, folder, expected_bytes):
         if "max_cache_bytes" not in self.config and "min_free_bytes" not in self.config:
